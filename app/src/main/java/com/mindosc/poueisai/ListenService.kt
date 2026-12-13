@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -49,7 +50,8 @@ class ListenService : Service() {
 
         fun matches(text: String): Boolean {
             val t = normalize(text)
-            return NORMALIZED_TRIGGERS.any { t.contains(it) }
+            val compact = t.replace(" ", "")
+            return NORMALIZED_TRIGGERS.any { t.contains(it) || compact.contains(it.replace(" ", "")) }
         }
     }
 
@@ -83,7 +85,7 @@ class ListenService : Service() {
                 acquire()
             }
             muteBeeps(true)
-            setStatus("Ακούω… πες «πού είσαι»")
+            listeningStatus()
             startListening()
         }
         return START_STICKY
@@ -119,38 +121,78 @@ class ListenService : Service() {
         }
     }
 
+    // Μηχανές αναγνώρισης με σειρά προτίμησης. Αν μία αποτυγχάνει, πάμε στην επόμενη.
+    private val engines: List<String> by lazy {
+        val l = mutableListOf<String>()
+        if (googleComponent() != null) l += "google"
+        l += "default"
+        if (Build.VERSION.SDK_INT >= 33) l += "ondevice"
+        l
+    }
+    private var engineIdx = 0
+    private var failsInRow = 0
+    private var gotReady = false
+    private var lastHeard = ""
+
+    private fun engineName() = when (engines.getOrNull(engineIdx)) {
+        "google" -> "Google"
+        "ondevice" -> "Στη συσκευή"
+        else -> "Προεπιλογή"
+    }
+
+    private fun googleComponent(): ComponentName? {
+        val cn = ComponentName(
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.voicesearch.serviceapi.GoogleRecognitionService"
+        )
+        return try {
+            packageManager.getServiceInfo(cn, 0); cn
+        } catch (_: Exception) { null }
+    }
+
     private fun createRecognizer(): SpeechRecognizer {
-        if (Build.VERSION.SDK_INT >= 33 &&
-            SpeechRecognizer.isOnDeviceRecognitionAvailable(this)
-        ) {
-            try {
-                return SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
-            } catch (_: Exception) { }
+        return when (engines[engineIdx]) {
+            "google" -> SpeechRecognizer.createSpeechRecognizer(this, googleComponent())
+            "ondevice" -> if (Build.VERSION.SDK_INT >= 33)
+                SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+            else SpeechRecognizer.createSpeechRecognizer(this)
+            else -> SpeechRecognizer.createSpeechRecognizer(this)
         }
-        return SpeechRecognizer.createSpeechRecognizer(this)
+    }
+
+    private fun nextEngine(reason: String) {
+        resetRecognizer()
+        failsInRow = 0
+        engineIdx = (engineIdx + 1) % engines.size
+        setStatus("$reason → δοκιμάζω: ${engineName()}")
     }
 
     private fun recognizerIntent() = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
         putExtra(RecognizerIntent.EXTRA_LANGUAGE, "el-GR")
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "el-GR")
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-        putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
-        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 8000L)
+        putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+    }
+
+    private fun listeningStatus() {
+        val heard = if (lastHeard.isNotEmpty()) "\nΆκουσα: «$lastHeard»" else ""
+        setStatus("Ακούω… πες «πού είσαι»\nΜηχανή: ${engineName()}$heard")
     }
 
     private fun startListening() {
         if (!running || paused) return
         triggeredThisRound = false
+        gotReady = false
         try {
             if (recognizer == null) {
                 recognizer = createRecognizer().also { it.setRecognitionListener(listener) }
             }
             recognizer?.startListening(recognizerIntent())
         } catch (e: Exception) {
-            resetRecognizer()
-            restart(1500)
+            nextEngine("Σφάλμα εκκίνησης")
+            restart(1000)
         }
     }
 
@@ -170,6 +212,11 @@ class ListenService : Service() {
     private fun check(results: Bundle?) {
         if (triggeredThisRound || paused) return
         val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: return
+        val first = list.firstOrNull { it.isNotBlank() }
+        if (first != null && first != lastHeard) {
+            lastHeard = first
+            listeningStatus()
+        }
         if (list.any { matches(it) }) {
             triggeredThisRound = true
             trigger()
@@ -184,14 +231,17 @@ class ListenService : Service() {
         responder.respond {
             handler.postDelayed({
                 paused = false
-                setStatus("Ακούω… πες «πού είσαι»")
+                listeningStatus()
                 startListening()
             }, 1200)
         }
     }
 
     private val listener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onReadyForSpeech(params: Bundle?) {
+            gotReady = true
+            failsInRow = 0
+        }
         override fun onBeginningOfSpeech() {}
         override fun onRmsChanged(rmsdB: Float) {}
         override fun onBufferReceived(buffer: ByteArray?) {}
@@ -202,26 +252,38 @@ class ListenService : Service() {
 
         override fun onResults(results: Bundle?) {
             check(results)
-            if (!paused) restart(150)
+            if (!paused) restart(100)
         }
 
         override fun onError(error: Int) {
             if (paused) return
             when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH,
-                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> restart(150)
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> { resetRecognizer(); restart(1000) }
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                    if (gotReady) { restart(100); return }
+                    // σφάλμα χωρίς να ξεκινήσει ποτέ η ακρόαση
+                    if (++failsInRow >= 4) nextEngine("Η μηχανή δεν ξεκινά")
+                    restart(500)
+                }
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
                     setStatus("Χρειάζεται άδεια μικροφώνου")
                     stopSelf()
                 }
-                SpeechRecognizer.ERROR_NETWORK,
-                SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
-                SpeechRecognizer.ERROR_SERVER -> {
-                    setStatus("Χωρίς ίντερνετ: κατέβασε τα ελληνικά offline (δες οδηγίες)")
-                    resetRecognizer(); restart(4000)
+                12, 13 -> { // γλώσσα μη διαθέσιμη σε αυτή τη μηχανή
+                    nextEngine("Δεν έχει ελληνικά")
+                    restart(500)
                 }
-                else -> { resetRecognizer(); restart(800) }
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                    resetRecognizer()
+                    if (++failsInRow >= 4) nextEngine("Απασχολημένη")
+                    restart(1000)
+                }
+                else -> {
+                    resetRecognizer()
+                    if (++failsInRow >= 3) nextEngine("Σφάλμα $error")
+                    else setStatus("Σφάλμα $error, ξαναδοκιμάζω…\nΜηχανή: ${engineName()}")
+                    restart(1000)
+                }
             }
         }
     }
